@@ -42,6 +42,10 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.0-flash"
     gemini_timeout_seconds: float = 8.0
+    gemini_max_rpm: int = 10
+    gemini_cooldown_seconds: float = 60.0
+    gemini_auto_commentary_enabled: bool = True
+    gemini_commentary_min_interval_seconds: float = 20.0
 
     # Optional Redis Pub/Sub for multi-instance WebSocket scaling
     redis_url: str = ""

@@ -2,7 +2,9 @@ import asyncio
 import json
 import logging
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple
+import time
+from collections import OrderedDict, deque
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
 import httpx
 
@@ -14,6 +16,12 @@ from app.services.ws_manager import ws_manager
 logger = logging.getLogger("krikbuzz.ai")
 
 INSUFFICIENT_DATA_RESPONSE = "I don't have enough match data to answer that question."
+
+_SECRET_PATTERNS = [
+    re.compile(r"AIza[0-9A-Za-z_\-]{10,}"),
+    re.compile(r"(key=)[^&\s\"']+", re.IGNORECASE),
+    re.compile(r"(x-goog-api-key['\"]?\s*[:=]\s*['\"]?)[^\s'\",}]+", re.IGNORECASE),
+]
 
 _UNSUPPORTED_TOPICS = re.compile(
     r"\b("
@@ -27,22 +35,129 @@ _UNSUPPORTED_TOPICS = re.compile(
 )
 
 
+def _redact_secret(text: str, secret: str = "") -> str:
+    """Scrub API keys and key-like tokens before writing anything to logs."""
+    cleaned = str(text)
+    if secret:
+        cleaned = cleaned.replace(secret, "[REDACTED]")
+    cleaned = _SECRET_PATTERNS[0].sub("[REDACTED]", cleaned)
+    cleaned = _SECRET_PATTERNS[1].sub(r"\1[REDACTED]", cleaned)
+    cleaned = _SECRET_PATTERNS[2].sub(r"\1[REDACTED]", cleaned)
+    return cleaned
+
+
+class _GeminiRateLimiter:
+    """Process-wide Gemini quota guard: RPM cap, 429 cooldown, and commentary throttle."""
+
+    def __init__(self, max_seen: int = 500):
+        self._timestamps: Deque[float] = deque()
+        self._cooldown_until: float = 0.0
+        self._last_commentary_at: float = 0.0
+        self._seen_commentary: OrderedDict[Tuple[str, int], bool] = OrderedDict()
+        self._max_seen = max_seen
+
+    def is_in_cooldown(self) -> Tuple[bool, float]:
+        remaining = self._cooldown_until - time.monotonic()
+        if remaining > 0:
+            return True, remaining
+        return False, 0.0
+
+    def trigger_cooldown(self, seconds: float) -> float:
+        bounded = max(5.0, min(float(seconds), 600.0))
+        self._cooldown_until = max(self._cooldown_until, time.monotonic() + bounded)
+        return bounded
+
+    def try_acquire(self, *, is_background: bool = False) -> bool:
+        """Atomically check cooldown, background throttle, and global RPM cap."""
+        settings = get_settings()
+        now = time.monotonic()
+
+        if now < self._cooldown_until:
+            return False
+
+        if is_background:
+            min_interval = max(0.0, float(settings.gemini_commentary_min_interval_seconds))
+            if self._last_commentary_at > 0 and (now - self._last_commentary_at) < min_interval:
+                return False
+
+        cutoff = now - 60.0
+        while self._timestamps and self._timestamps[0] <= cutoff:
+            self._timestamps.popleft()
+
+        max_rpm = max(1, int(settings.gemini_max_rpm))
+        if len(self._timestamps) >= max_rpm:
+            return False
+
+        self._timestamps.append(now)
+        if is_background:
+            self._last_commentary_at = now
+        return True
+
+    def mark_commentary_scheduled(self, match_id: str, seq: int) -> bool:
+        """Return True if newly marked, False if this (match_id, seq) was already queued."""
+        key = (match_id, int(seq))
+        if key in self._seen_commentary:
+            return False
+        self._seen_commentary[key] = True
+        while len(self._seen_commentary) > self._max_seen:
+            self._seen_commentary.popitem(last=False)
+        return True
+
+    def reset(self) -> None:
+        self._timestamps.clear()
+        self._cooldown_until = 0.0
+        self._last_commentary_at = 0.0
+        self._seen_commentary.clear()
+
+
+_gemini_limiter = _GeminiRateLimiter()
+
+
+def _parse_retry_after(header_val: Optional[str], default_seconds: float) -> float:
+    if not header_val:
+        return default_seconds
+    try:
+        return max(5.0, float(header_val.strip()))
+    except (ValueError, TypeError):
+        return default_seconds
+
+
+def _is_key_commentary_event(ball: Dict[str, Any]) -> bool:
+    """Only invoke Gemini background commentary on high-impact moments."""
+    return bool(ball.get("wicket")) or int(ball.get("runs", 0)) in (4, 6)
+
+
 async def call_gemini(
     prompt: str,
     system_instruction: Optional[str] = None,
     max_tokens: int = 180,
     temperature: float = 0.2,
-    retries: int = 2,
+    retries: int = 1,
+    is_background: bool = False,
 ) -> Optional[str]:
-    """Call Google Gemini REST API asynchronously with retries and timeouts."""
+    """Call Google Gemini REST API using x-goog-api-key header with quota protection."""
     settings = get_settings()
-    if not settings.gemini_api_key:
+    api_key = settings.gemini_api_key.strip()
+    if not api_key:
+        return None
+
+    in_cooldown, remaining = _gemini_limiter.is_in_cooldown()
+    if in_cooldown:
+        logger.debug("Skipping Gemini call during 429 cooldown (%.1fs remaining)", remaining)
+        return None
+
+    if not _gemini_limiter.try_acquire(is_background=is_background):
+        logger.debug("Skipping Gemini call due to rate limit/throttle (background=%s)", is_background)
         return None
 
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{settings.gemini_model}:generateContent?key={settings.gemini_api_key}"
+        f"{settings.gemini_model}:generateContent"
     )
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key,
+    }
 
     body: Dict[str, Any] = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -57,7 +172,7 @@ async def call_gemini(
     for attempt in range(retries + 1):
         try:
             async with httpx.AsyncClient(timeout=settings.gemini_timeout_seconds) as client:
-                resp = await client.post(url, json=body)
+                resp = await client.post(url, json=body, headers=headers)
             if resp.status_code == 200:
                 data = resp.json()
                 candidates = data.get("candidates") or []
@@ -67,16 +182,28 @@ async def call_gemini(
                     if text:
                         return text
                 return None
-            if resp.status_code in (429, 500, 502, 503, 504) and attempt < retries:
+            if resp.status_code == 429:
+                cooldown = _parse_retry_after(
+                    resp.headers.get("retry-after"),
+                    settings.gemini_cooldown_seconds,
+                )
+                applied = _gemini_limiter.trigger_cooldown(cooldown)
+                logger.warning(
+                    "Gemini API returned HTTP 429 (quota/rate limit). Cooling down for %.0fs and using fallback.",
+                    applied,
+                )
+                return None
+            if resp.status_code in (500, 502, 503, 504) and attempt < retries:
                 await asyncio.sleep(0.6 * (attempt + 1))
                 continue
-            logger.warning("Gemini API returned status %s: %s", resp.status_code, resp.text[:200])
+            logger.warning("Gemini API returned HTTP %s; using fallback.", resp.status_code)
             return None
         except Exception as exc:
             if attempt < retries:
                 await asyncio.sleep(0.5 * (attempt + 1))
                 continue
-            logger.warning("Gemini API request failed: %s", exc)
+            safe_err = _redact_secret(str(exc), api_key)
+            logger.warning("Gemini API request failed (%s): %s", type(exc).__name__, safe_err[:200])
             return None
     return None
 
@@ -112,31 +239,43 @@ def _template_commentary(ball: Dict[str, Any]) -> str:
 
 
 async def generate_commentary_for_ball(match_id: str, ball: Dict[str, Any]) -> str:
-    """Generate one concise line of AI commentary without blocking live updates."""
-    facts = {
-        "over": ball["over"],
-        "ball": ball["ball"],
-        "batsman": ball["batsman"],
-        "bowler": ball["bowler"],
-        "runs_off_bat": ball.get("runs", 0),
-        "extras": ball.get("extras", 0),
-        "extra_type": ball.get("extra_type"),
-        "is_legal": ball.get("is_legal", True),
-        "wicket": ball.get("wicket", False),
-        "wicket_type": ball.get("wicket_type"),
-    }
+    """Generate one concise line of commentary without blocking live updates or burning quota."""
+    settings = get_settings()
+    ai_text: Optional[str] = None
 
-    prompt = (
-        "Write exactly ONE short, vivid cricket commentary sentence (max 18 words) "
-        "describing ONLY this delivery. Do not invent player stats, match scores, or history.\n"
-        f"Delivery JSON: {json.dumps(facts)}"
-    )
-    sys_inst = (
-        "You are a concise cricket commentator. Use ONLY the provided JSON fields. "
-        "Never invent career stats, team totals, or unprovided context."
-    )
+    if settings.gemini_auto_commentary_enabled and settings.gemini_api_key and _is_key_commentary_event(ball):
+        facts = {
+            "over": ball["over"],
+            "ball": ball["ball"],
+            "batsman": ball["batsman"],
+            "bowler": ball["bowler"],
+            "runs_off_bat": ball.get("runs", 0),
+            "extras": ball.get("extras", 0),
+            "extra_type": ball.get("extra_type"),
+            "is_legal": ball.get("is_legal", True),
+            "wicket": ball.get("wicket", False),
+            "wicket_type": ball.get("wicket_type"),
+        }
 
-    ai_text = await call_gemini(prompt, system_instruction=sys_inst, max_tokens=60, temperature=0.45, retries=1)
+        prompt = (
+            "Write exactly ONE short, vivid cricket commentary sentence (max 18 words) "
+            "describing ONLY this delivery. Do not invent player stats, match scores, or history.\n"
+            f"Delivery JSON: {json.dumps(facts)}"
+        )
+        sys_inst = (
+            "You are a concise cricket commentator. Use ONLY the provided JSON fields. "
+            "Never invent career stats, team totals, or unprovided context."
+        )
+
+        ai_text = await call_gemini(
+            prompt,
+            system_instruction=sys_inst,
+            max_tokens=60,
+            temperature=0.45,
+            retries=0,
+            is_background=True,
+        )
+
     if ai_text:
         commentary = " ".join(ai_text.strip().strip('"').split())
         if len(commentary) > 220:
@@ -163,7 +302,9 @@ async def generate_commentary_for_ball(match_id: str, ball: Dict[str, Any]) -> s
 
 
 def schedule_commentary_task(match_id: str, ball: Dict[str, Any]) -> None:
-    """Fire-and-forget async task so live scoreboard and WS fan-out are never delayed."""
+    """Fire-and-forget async task deduplicated by (match_id, seq)."""
+    if not _gemini_limiter.mark_commentary_scheduled(match_id, int(ball["seq"])):
+        return
     try:
         loop = asyncio.get_running_loop()
         loop.create_task(_safe_commentary(match_id, ball))
@@ -175,7 +316,13 @@ async def _safe_commentary(match_id: str, ball: Dict[str, Any]) -> None:
     try:
         await generate_commentary_for_ball(match_id, ball)
     except Exception as exc:
-        logger.warning("Background commentary task failed for seq=%s: %s", ball.get("seq"), exc)
+        safe_err = _redact_secret(str(exc), get_settings().gemini_api_key.strip())
+        logger.warning(
+            "Background commentary task failed for seq=%s (%s): %s",
+            ball.get("seq"),
+            type(exc).__name__,
+            safe_err[:200],
+        )
 
 
 def _extract_numbers(text: str) -> Set[str]:
