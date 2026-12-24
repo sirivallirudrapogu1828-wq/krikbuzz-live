@@ -327,18 +327,32 @@ def compute_scoreboard(
     else:
         status_str = "live"
 
-    # Compute top scorer across match cycle
-    all_batters = inn1["batting_card"] + inn2["batting_card"]
+    # Compute top scorer across match cycle (annotated with innings & team)
+    inn1_batters = [{**b, "innings": 1, "team": team_a} for b in inn1["batting_card"]]
+    inn2_batters = [{**b, "innings": 2, "team": team_b} for b in inn2["batting_card"]]
+    all_batters = inn1_batters + inn2_batters
     top_scorer = max(all_batters, key=lambda x: (x["runs"], -x["balls"]), default=None)
     if top_scorer and top_scorer["runs"] == 0 and top_scorer["balls"] == 0:
         top_scorer = None
 
-    all_bowlers = inn1["bowling_card"] + inn2["bowling_card"]
+    active_batters = inn2_batters if current_innings == 2 else inn1_batters
+    current_innings_top_scorer = max(active_batters, key=lambda x: (x["runs"], -x["balls"]), default=None)
+    if current_innings_top_scorer and current_innings_top_scorer["runs"] == 0 and current_innings_top_scorer["balls"] == 0:
+        current_innings_top_scorer = None
+
+    inn1_bowlers = [{**bw, "innings": 1, "team": team_b} for bw in inn1["bowling_card"]]
+    inn2_bowlers = [{**bw, "innings": 2, "team": team_a} for bw in inn2["bowling_card"]]
+    all_bowlers = inn1_bowlers + inn2_bowlers
     top_bowler = max(all_bowlers, key=lambda x: (x["wickets"], -x["runs"]), default=None)
     if top_bowler and top_bowler["wickets"] == 0:
         top_bowler = None
 
-    last_seq = max((int(b["seq"]) for b in balls), default=0)
+    active_bowlers = inn2_bowlers if current_innings == 2 else inn1_bowlers
+    current_innings_top_bowler = max(active_bowlers, key=lambda x: (x["wickets"], -x["runs"]), default=None)
+    if current_innings_top_bowler and current_innings_top_bowler["wickets"] == 0:
+        current_innings_top_bowler = None
+
+    last_seq = max(int(match.get("last_seq", 0)), max((int(b["seq"]) for b in balls), default=0))
     last_ball = serialize_ball(cycle_balls[-1]) if cycle_balls else None
 
     # Active over balls
@@ -385,7 +399,9 @@ def compute_scoreboard(
         "total_runs_match": inn1["runs"] + inn2["runs"],
         "total_wickets_match": inn1["wickets"] + inn2["wickets"],
         "top_scorer": top_scorer,
+        "current_innings_top_scorer": current_innings_top_scorer,
         "top_bowler": top_bowler,
+        "current_innings_top_bowler": current_innings_top_bowler,
         "innings_1": inn1,
         "innings_2": inn2,
         "current_over_balls": current_over_balls,

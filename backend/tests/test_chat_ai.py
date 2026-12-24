@@ -1,4 +1,6 @@
-from tests.conftest import signup_fan
+from app.database import get_db
+from app.services.cricket import calc_run_rate, format_overs
+from tests.conftest import login_user, signup_fan
 
 
 def test_chat_moderation_and_rate_limiting(client):
@@ -51,3 +53,148 @@ def test_ask_the_match_grounding_and_guardrails(client):
     r5 = client.post("/api/matches/demo/ask", json={"question": "What is the weather forecast tomorrow?"})
     assert r5.status_code == 200
     assert r5.json()["answer"] == "I don't have enough match data to answer that question."
+
+
+async def test_ask_match_cross_innings_and_snapshot_consistency(client):
+    """Regression: Innings 1 top scorer vs Innings 2 live snapshot must stay mutually consistent."""
+    db = get_db()
+    # Replace seeded cycle 1 balls with a complete 5-over Innings 1 + partial Innings 2 (8/1 in 1.1 ov)
+    await db.balls.delete_many({"match_id": "demo"})
+    await db.matches.update_one({"match_id": "demo"}, {"$set": {"current_cycle": 1, "last_seq": 37}})
+
+    balls = []
+    seq = 1
+    # Innings 1: 5 overs (30 legal balls). Rohit Sharma scores 21 off 15 balls; others score 31 -> 52/2
+    for i in range(15):
+        over = (i // 6) + 1
+        ball = (i % 6) + 1
+        runs = 4 if i == 0 else (6 if i == 5 else (2 if i in (2, 7, 10) else (1 if i in (1, 3, 6, 9, 14) else 0)))
+        balls.append({
+            "match_id": "demo", "cycle": 1, "innings": 1, "seq": seq,
+            "over": over, "ball": ball,
+            "batsman": "Rohit Sharma", "non_striker": "Virat Kohli", "bowler": "Jofra Archer",
+            "runs": runs, "extras": 0, "extra_type": None, "is_legal": True,
+            "wicket": False, "wicket_type": None, "dismissed_batsman": None,
+            "batting_team": "India Warriors", "bowling_team": "Royal Strikers",
+            "timestamp": "2026-12-24T12:00:00+00:00", "commentary": "",
+        })
+        seq += 1
+
+    # Remaining 15 legal balls in Innings 1: Virat Kohli scores 31 (with 2 wickets)
+    for i in range(15, 30):
+        over = (i // 6) + 1
+        ball = (i % 6) + 1
+        is_w = i in (20, 28)
+        runs = 0 if is_w else (4 if i in (16, 22) else (2 if i in (17, 18, 19, 21, 23, 24, 25, 26, 27, 29) else 3))
+        balls.append({
+            "match_id": "demo", "cycle": 1, "innings": 1, "seq": seq,
+            "over": over, "ball": ball,
+            "batsman": "Virat Kohli" if i <= 20 else "Suryakumar Yadav",
+            "non_striker": "Rohit Sharma", "bowler": "Mark Wood",
+            "runs": runs, "extras": 0, "extra_type": None, "is_legal": True,
+            "wicket": is_w, "wicket_type": "caught" if is_w else None,
+            "dismissed_batsman": "Virat Kohli" if i == 20 else ("Suryakumar Yadav" if i == 28 else None),
+            "batting_team": "India Warriors", "bowling_team": "Royal Strikers",
+            "timestamp": "2026-12-24T12:05:00+00:00", "commentary": "",
+        })
+        seq += 1
+
+    # Innings 2: 1.1 overs (7 legal balls) -> 8/1 (Jos Buttler 6 off 4, Phil Salt 2 off 3, out)
+    inn2_runs = [2, 0, 4, 0, 1, 1, 0]
+    for idx, r in enumerate(inn2_runs):
+        over = (idx // 6) + 1
+        ball = (idx % 6) + 1
+        is_w = idx == 6
+        batter = "Jos Buttler" if idx in (0, 2, 4, 5) else "Phil Salt"
+        balls.append({
+            "match_id": "demo", "cycle": 1, "innings": 2, "seq": seq,
+            "over": over, "ball": ball,
+            "batsman": batter, "non_striker": "Phil Salt" if batter == "Jos Buttler" else "Jos Buttler",
+            "bowler": "Jasprit Bumrah",
+            "runs": r, "extras": 0, "extra_type": None, "is_legal": True,
+            "wicket": is_w, "wicket_type": "bowled" if is_w else None,
+            "dismissed_batsman": batter if is_w else None,
+            "batting_team": "Royal Strikers", "bowling_team": "India Warriors",
+            "timestamp": "2026-12-24T12:10:00+00:00", "commentary": "",
+        })
+        seq += 1
+
+    for b in balls:
+        await db.balls.insert_one(b)
+
+    sb = client.get("/api/matches/demo").json()
+    assert sb["current_innings"] == 2
+    assert f"{sb['runs']}/{sb['wickets']}" == "8/1"
+    assert sb["overs"] == "1.1"
+
+    # Ask for top scorer: answer and verified snapshot must both reflect the same state
+    ask_top = client.post("/api/matches/demo/ask", json={"question": "Who is the top scorer?"}).json()
+    assert "Rohit Sharma" in ask_top["answer"]
+    assert "Innings 1" in ask_top["answer"]
+    assert "21 runs off 15 balls" in ask_top["answer"]
+    assert "Innings 2" in ask_top["answer"]
+    assert "Jos Buttler" in ask_top["answer"]
+
+    snap = ask_top["stats_used"]
+    assert snap["innings"] == 2
+    assert snap["score"] == "8/1"
+    assert snap["overs"] == "1.1"
+    assert snap["run_rate"] == calc_run_rate(8, 7)
+    assert "innings_1_score" in snap
+    assert f"{sb['innings_1']['runs']}/{sb['innings_1']['wickets']}" in snap["innings_1_score"]
+
+    # Ask score, CRR, wickets -> all mutually consistent with scoreboard
+    ask_score = client.post("/api/matches/demo/ask", json={"question": "What is the current score?"}).json()
+    assert "8/1" in ask_score["answer"]
+    assert "1.1 overs" in ask_score["answer"]
+    assert ask_score["stats_used"]["score"] == "8/1"
+
+    ask_crr = client.post("/api/matches/demo/ask", json={"question": "What is the current run rate?"}).json()
+    assert str(sb["run_rate"]) in ask_crr["answer"]
+
+    # Boundary counts: both match totals and current-innings totals must be explicitly consistent
+    ask_bounds = client.post("/api/matches/demo/ask", json={"question": "How many fours and sixes?"}).json()
+    ans_b = ask_bounds["answer"]
+    assert f"{sb['fours']} four(s) and {sb['sixes']} six(es) total" in ans_b
+    assert f"Innings 1 — India Warriors: {sb['innings_1']['fours']} four(s), {sb['innings_1']['sixes']} six(es)" in ans_b
+    assert f"Innings 2 — Royal Strikers 8/1 in 1.1 ov: {sb['innings_2']['fours']} four(s), {sb['innings_2']['sixes']} six(es)" in ans_b
+    assert ask_bounds["stats_used"]["fours"] == sb["fours"]
+    assert ask_bounds["stats_used"]["sixes"] == sb["sixes"]
+    assert ask_bounds["stats_used"]["innings_fours"] == sb["innings_2"]["fours"]
+    assert ask_bounds["stats_used"]["innings_sixes"] == sb["innings_2"]["sixes"]
+
+    # Mathematical consistency across both innings cards
+    for inn_key in ("innings_1", "innings_2"):
+        inn = sb[inn_key]
+        bat_runs = sum(b["runs"] for b in inn["batting_card"])
+        bowl_runs = sum(bw["runs"] for bw in inn["bowling_card"])
+        bowl_balls = sum(bw["legal_balls"] for bw in inn["bowling_card"])
+        assert bat_runs + inn["extras"] == inn["runs"]
+        assert bowl_runs == inn["runs"]
+        assert bowl_balls == inn["legal_balls"]
+        assert inn["overs"] == format_overs(inn["legal_balls"])
+        assert inn["run_rate"] == calc_run_rate(inn["runs"], inn["legal_balls"])
+
+
+async def test_ask_match_cycle_isolation_and_rollover_guard(client):
+    """Regression: Active cycle > 5000 seq must not truncate, and empty rollover cycle falls back safely."""
+    db = get_db()
+    await db.balls.insert_one({
+        "match_id": "demo", "cycle": 99, "innings": 1, "seq": 6001,
+        "over": 1, "ball": 1,
+        "batsman": "Suryakumar Yadav", "non_striker": "Hardik Pandya", "bowler": "Mark Wood",
+        "runs": 6, "extras": 0, "extra_type": None, "is_legal": True,
+        "wicket": False, "wicket_type": None, "dismissed_batsman": None,
+        "batting_team": "India Warriors", "bowling_team": "Royal Strikers",
+        "timestamp": "2026-12-24T12:20:00+00:00", "commentary": "",
+    })
+    # Simulate rollover where current_cycle just bumped to 100 before ball 6002 is inserted
+    await db.matches.update_one({"match_id": "demo"}, {"$set": {"current_cycle": 100, "last_seq": 6001}})
+
+    res = client.post("/api/matches/demo/ask", json={"question": "Who is the top scorer?"})
+    assert res.status_code == 200
+    body = res.json()
+    assert "Suryakumar Yadav" in body["answer"]
+    assert body["stats_used"]["cycle"] == 99
+    assert body["stats_used"]["score"] == "6/0"
+    assert body["stats_used"]["overs"] == "0.1"

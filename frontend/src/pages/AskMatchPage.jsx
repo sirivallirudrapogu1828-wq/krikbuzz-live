@@ -120,7 +120,10 @@ export default function AskMatchPage() {
                 <p>{m.text}</p>
                 {m.stats_used && (
                   <p className="mt-2 border-t border-navy-700/70 pt-1.5 text-[11px] text-slate-400 tabular-nums">
-                    Verified snapshot: {m.stats_used.score} ({m.stats_used.overs} ov, CRR {m.stats_used.run_rate}) • Source: {m.provider}
+                    Verified snapshot: {m.stats_used.innings ? `Inn ${m.stats_used.innings} ` : ''}
+                    {m.stats_used.score} ({m.stats_used.overs} ov, CRR {m.stats_used.run_rate})
+                    {m.stats_used.innings_1_score ? ` • Inn 1: ${m.stats_used.innings_1_score}` : ''}
+                    {' '}• Source: {m.provider}
                   </p>
                 )}
               </div>

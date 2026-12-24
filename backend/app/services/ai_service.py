@@ -373,6 +373,7 @@ def _build_facts_snapshot(sb: Dict[str, Any]) -> Dict[str, Any]:
         }
 
     return {
+        "cycle": sb["cycle"],
         "title": sb["title"],
         "batting_team": sb["batting_team"],
         "bowling_team": sb["bowling_team"],
@@ -395,7 +396,9 @@ def _build_facts_snapshot(sb: Dict[str, Any]) -> Dict[str, Any]:
         "status": sb["status"],
         "result": sb["result"],
         "top_scorer": sb["top_scorer"],
+        "current_innings_top_scorer": sb.get("current_innings_top_scorer"),
         "top_bowler": sb["top_bowler"],
+        "current_innings_top_bowler": sb.get("current_innings_top_bowler"),
         "current_batsmen": sb["current_batsmen"],
         "current_bowler": sb["current_bowler"],
         "last_over": last_over_data,
@@ -430,22 +433,41 @@ def _deterministic_grounded_answer(question: str, facts: Dict[str, Any]) -> Tupl
         ts = facts.get("top_scorer")
         if not ts:
             return INSUFFICIENT_DATA_RESPONSE, True
-        return (
-            f"The top scorer is {ts['name']} with {ts['runs']} runs off {ts['balls']} balls "
-            f"({ts['fours']} fours, {ts['sixes']} sixes, SR {ts['strike_rate']}).",
-            True,
+        ts_inn = ts.get("innings", facts["current_innings"])
+        ts_team = ts.get("team", facts["batting_team"])
+        msg = (
+            f"The match top scorer is {ts['name']} ({ts_team}, Innings {ts_inn}) with {ts['runs']} runs "
+            f"off {ts['balls']} balls ({ts['fours']} fours, {ts['sixes']} sixes, SR {ts['strike_rate']})."
         )
+        if ts_inn != facts["current_innings"]:
+            inn_ts = facts.get("current_innings_top_scorer")
+            if inn_ts:
+                msg += (
+                    f" In the current innings (Innings {facts['current_innings']}, "
+                    f"{facts['batting_team']} {facts['score']} in {facts['overs']} ov), "
+                    f"the top scorer is {inn_ts['name']} with {inn_ts['runs']} runs off {inn_ts['balls']} balls."
+                )
+        return msg, True
 
     # Top bowler / most wickets
     if any(k in q for k in ("top bowler", "best bowler", "most wickets", "leading wicket")):
         tb = facts.get("top_bowler")
         if not tb:
             return INSUFFICIENT_DATA_RESPONSE, True
-        return (
-            f"The top bowler is {tb['name']} with {tb['wickets']} wicket(s) for {tb['runs']} runs "
-            f"in {tb['overs']} overs (economy {tb['economy']}).",
-            True,
+        tb_inn = tb.get("innings", facts["current_innings"])
+        tb_team = tb.get("team", facts["bowling_team"])
+        msg = (
+            f"The match top bowler is {tb['name']} ({tb_team}, Innings {tb_inn}) with {tb['wickets']} wicket(s) "
+            f"for {tb['runs']} runs in {tb['overs']} overs (economy {tb['economy']})."
         )
+        if tb_inn != facts["current_innings"]:
+            inn_tb = facts.get("current_innings_top_bowler")
+            if inn_tb:
+                msg += (
+                    f" In the current innings (Innings {facts['current_innings']}), "
+                    f"{inn_tb['name']} leads with {inn_tb['wickets']} wicket(s) for {inn_tb['runs']} runs."
+                )
+        return msg, True
 
     # Current bowler
     if "current bowler" in q or "who is bowling" in q or "bowler" in q:
@@ -479,9 +501,18 @@ def _deterministic_grounded_answer(question: str, facts: Dict[str, Any]) -> Tupl
 
     # Fours and sixes / boundaries
     if any(k in q for k in ("four", "six", "boundar", "4s", "6s")):
+        if facts["current_innings"] == 1:
+            return (
+                f"In Innings 1 ({facts['batting_team']} {facts['score']} in {facts['overs']} ov), "
+                f"there have been {facts['fours']} four(s) and {facts['sixes']} six(es).",
+                True,
+            )
+        inn1 = facts["innings_1_summary"]
         return (
-            f"In the current match cycle, there have been {facts['fours']} four(s) and {facts['sixes']} six(es) "
-            f"({facts['innings_fours']} four(s) and {facts['innings_sixes']} six(es) in the current innings).",
+            f"Across Match #{facts['cycle']}, there have been {facts['fours']} four(s) and {facts['sixes']} six(es) total "
+            f"(Innings 1 — {inn1['team']}: {inn1['fours']} four(s), {inn1['sixes']} six(es); "
+            f"Innings 2 — {facts['batting_team']} {facts['score']} in {facts['overs']} ov: "
+            f"{facts['innings_fours']} four(s), {facts['innings_sixes']} six(es)).",
             True,
         )
 
@@ -535,6 +566,65 @@ def _deterministic_grounded_answer(question: str, facts: Dict[str, Any]) -> Tupl
     return INSUFFICIENT_DATA_RESPONSE, True
 
 
+def _stats_used_snapshot(facts: Dict[str, Any]) -> Dict[str, Any]:
+    """Build a verified snapshot directly from the same facts dict used to answer."""
+    snapshot: Dict[str, Any] = {
+        "cycle": facts["cycle"],
+        "innings": facts["current_innings"],
+        "batting_team": facts["batting_team"],
+        "score": facts["score"],
+        "overs": facts["overs"],
+        "run_rate": facts["run_rate"],
+        "fours": facts["fours"],
+        "sixes": facts["sixes"],
+        "innings_fours": facts["innings_fours"],
+        "innings_sixes": facts["innings_sixes"],
+        "total_runs_match": facts["total_runs_match"],
+        "total_wickets_match": facts["total_wickets_match"],
+    }
+    if facts["current_innings"] == 2:
+        inn1 = facts["innings_1_summary"]
+        snapshot["innings_1_score"] = (
+            f"{inn1['team']} {inn1['runs']}/{inn1['wickets']} ({inn1['overs']} ov)"
+        )
+    return snapshot
+
+
+async def _load_match_snapshot(match_id: str) -> Optional[Tuple[Dict[str, Any], List[Dict[str, Any]]]]:
+    """Load match metadata and its active cycle's balls atomically without 5000-ball truncation."""
+    db = get_db()
+    match = await db.matches.find_one({"match_id": match_id}, {"_id": 0})
+    if not match:
+        return None
+
+    cycle = int(match.get("current_cycle", 1))
+    balls = (
+        await db.balls.find({"match_id": match_id, "cycle": cycle}, {"_id": 0})
+        .sort("seq", 1)
+        .to_list(length=2000)
+    )
+
+    # Race-condition guard: if simulator just rolled current_cycle forward before inserting
+    # the first ball of the new cycle, fall back to the latest cycle that actually has balls.
+    if not balls:
+        latest_ball = await db.balls.find_one(
+            {"match_id": match_id}, {"_id": 0}, sort=[("seq", -1)]
+        )
+        if not latest_ball:
+            return None
+        fallback_cycle = int(latest_ball.get("cycle", 1))
+        balls = (
+            await db.balls.find({"match_id": match_id, "cycle": fallback_cycle}, {"_id": 0})
+            .sort("seq", 1)
+            .to_list(length=2000)
+        )
+        if not balls:
+            return None
+        match = {**match, "current_cycle": fallback_cycle}
+
+    return match, balls
+
+
 async def answer_match_question(match_id: str, question: str) -> Dict[str, Any]:
     """Answer cricket Q&A strictly grounded in MongoDB match data."""
     if _UNSUPPORTED_TOPICS.search(question):
@@ -545,9 +635,8 @@ async def answer_match_question(match_id: str, question: str) -> Dict[str, Any]:
             "stats_used": None,
         }
 
-    db = get_db()
-    match = await db.matches.find_one({"match_id": match_id}, {"_id": 0})
-    if not match:
+    loaded = await _load_match_snapshot(match_id)
+    if not loaded:
         return {
             "answer": INSUFFICIENT_DATA_RESPONSE,
             "grounded": True,
@@ -555,17 +644,10 @@ async def answer_match_question(match_id: str, question: str) -> Dict[str, Any]:
             "stats_used": None,
         }
 
-    balls = await db.balls.find({"match_id": match_id}, {"_id": 0}).sort("seq", 1).to_list(length=5000)
-    if not balls:
-        return {
-            "answer": INSUFFICIENT_DATA_RESPONSE,
-            "grounded": True,
-            "provider": "guardrail",
-            "stats_used": None,
-        }
-
+    match, balls = loaded
     sb = compute_scoreboard(match, balls)
     facts = _build_facts_snapshot(sb)
+    stats_used = _stats_used_snapshot(facts)
 
     # Try Gemini with strict grounding & numeric post-validation
     settings = get_settings()
@@ -573,6 +655,8 @@ async def answer_match_question(match_id: str, question: str) -> Dict[str, Any]:
         sys_inst = (
             "You are Krikbuzz Live's match data assistant. Answer ONLY using the provided JSON match facts. "
             "Do NOT use external cricket knowledge, do NOT extrapolate, and do NOT invent any numbers or players. "
+            "Always state whether a player total, score, or boundary count is for Innings 1, Innings 2 (current innings), "
+            "or the full match total so it is never confused with the current innings snapshot. "
             f"If the JSON does not directly contain the answer, respond with the exact sentence: {INSUFFICIENT_DATA_RESPONSE}"
         )
         prompt = (
@@ -588,11 +672,7 @@ async def answer_match_question(match_id: str, question: str) -> Dict[str, Any]:
                     "answer": INSUFFICIENT_DATA_RESPONSE,
                     "grounded": True,
                     "provider": "gemini",
-                    "stats_used": {
-                        "score": facts["score"],
-                        "overs": facts["overs"],
-                        "run_rate": facts["run_rate"],
-                    },
+                    "stats_used": stats_used,
                 }
 
             # Verify all numbers in Gemini's output actually exist in the DB facts
@@ -605,13 +685,7 @@ async def answer_match_question(match_id: str, question: str) -> Dict[str, Any]:
                     "answer": cleaned,
                     "grounded": True,
                     "provider": "gemini",
-                    "stats_used": {
-                        "score": facts["score"],
-                        "overs": facts["overs"],
-                        "run_rate": facts["run_rate"],
-                        "fours": facts["fours"],
-                        "sixes": facts["sixes"],
-                    },
+                    "stats_used": stats_used,
                 }
             logger.warning("Rejected ungrounded Gemini numbers %s; using verified DB answer", unverified)
 
@@ -621,29 +695,18 @@ async def answer_match_question(match_id: str, question: str) -> Dict[str, Any]:
         "answer": answer,
         "grounded": grounded,
         "provider": "verified-db",
-        "stats_used": {
-            "score": facts["score"],
-            "overs": facts["overs"],
-            "run_rate": facts["run_rate"],
-            "fours": facts["fours"],
-            "sixes": facts["sixes"],
-        },
+        "stats_used": stats_used,
     }
 
 
 async def generate_innings_summary(match_id: str) -> Dict[str, Any]:
     """Generate a grounded 3-highlight summary for the current match state."""
-    db = get_db()
-    match = await db.matches.find_one({"match_id": match_id}, {"_id": 0})
-    if not match:
+    loaded = await _load_match_snapshot(match_id)
+    if not loaded:
         return {"highlights": [], "summary": INSUFFICIENT_DATA_RESPONSE, "provider": "guardrail"}
 
-    balls = await db.balls.find({"match_id": match_id}, {"_id": 0}).sort("seq", 1).to_list(length=5000)
-    if not balls:
-        return {"highlights": [], "summary": INSUFFICIENT_DATA_RESPONSE, "provider": "guardrail"}
-
+    match, balls = loaded
     sb = compute_scoreboard(match, balls)
-    facts = _build_facts_snapshot(sb)
 
     # Always prepare accurate DB highlights
     highlights: List[str] = [

@@ -23,14 +23,36 @@ async def _load_match_or_404(match_id: str) -> dict:
     return match
 
 
+async def _load_cycle_balls(match: dict) -> tuple[dict, list]:
+    db = get_db()
+    match_id = match["match_id"]
+    cycle = int(match.get("current_cycle", 1))
+    balls = (
+        await db.balls.find({"match_id": match_id, "cycle": cycle}, {"_id": 0})
+        .sort("seq", 1)
+        .to_list(length=2000)
+    )
+    if not balls and cycle > 1:
+        latest = await db.balls.find_one({"match_id": match_id}, {"_id": 0}, sort=[("seq", -1)])
+        if latest:
+            fallback_cycle = int(latest.get("cycle", 1))
+            balls = (
+                await db.balls.find({"match_id": match_id, "cycle": fallback_cycle}, {"_id": 0})
+                .sort("seq", 1)
+                .to_list(length=2000)
+            )
+            match = {**match, "current_cycle": fallback_cycle}
+    return match, balls
+
+
 @router.get("")
 async def list_matches():
     db = get_db()
     matches = await db.matches.find({}, {"_id": 0}).to_list(length=100)
     results = []
     for m in matches:
-        balls = await db.balls.find({"match_id": m["match_id"]}, {"_id": 0}).sort("seq", 1).to_list(length=10000)
-        sb = compute_scoreboard(m, balls)
+        snap_match, balls = await _load_cycle_balls(m)
+        sb = compute_scoreboard(snap_match, balls)
         results.append(sb)
     return {"matches": results}
 
@@ -38,9 +60,8 @@ async def list_matches():
 @router.get("/{match_id}")
 async def get_match_scoreboard(match_id: str):
     match = await _load_match_or_404(match_id)
-    db = get_db()
-    balls = await db.balls.find({"match_id": match_id}, {"_id": 0}).sort("seq", 1).to_list(length=10000)
-    return compute_scoreboard(match, balls)
+    snap_match, balls = await _load_cycle_balls(match)
+    return compute_scoreboard(snap_match, balls)
 
 
 @router.get("/{match_id}/balls")
