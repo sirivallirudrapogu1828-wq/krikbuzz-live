@@ -7,7 +7,7 @@ A production-quality, real-time AI cricket live-score platform featuring sub-sec
 - **Frontend:** React 18, Vite, JavaScript, Tailwind CSS, React Router, Axios, Lucide Icons (deployable to **Vercel**)
 - **Backend:** Python FastAPI, Native WebSockets, Argon2 (`argon2-cffi`), JWT (`PyJWT`), optional Redis Pub/Sub (deployable to **Render**)
 - **Database:** MongoDB (`pymongo.AsyncMongoClient` for **MongoDB Atlas**; isolated `mongomock` adapter for pytest & offline dev fallback)
-- **AI:** Google Gemini REST API (`gemini-2.0-flash`) with factual fallbacks & numeric grounding guardrails
+- **AI:** Google Gemini REST API (`gemini-3.8-flash`) with factual fallbacks & numeric grounding guardrails
 
 ## Project Structure
 
