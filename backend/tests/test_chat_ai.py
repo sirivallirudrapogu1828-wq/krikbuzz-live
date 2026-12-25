@@ -198,3 +198,120 @@ async def test_ask_match_cycle_isolation_and_rollover_guard(client):
     assert body["stats_used"]["cycle"] == 99
     assert body["stats_used"]["score"] == "6/0"
     assert body["stats_used"]["overs"] == "0.1"
+
+
+async def test_ask_match_chase_scenario_consistency(client):
+    """Regression: target, score, wickets, legal balls, remaining balls, and runs needed match 100%."""
+    db = get_db()
+    await db.balls.delete_many({"match_id": "demo"})
+
+    # Stale Cycle 1 data that MUST be ignored when Cycle 2 is active
+    stale_balls = [
+        {
+            "match_id": "demo", "cycle": 1, "innings": 1, "seq": i,
+            "over": 1, "ball": i,
+            "batsman": "Rohit Sharma", "non_striker": "Virat Kohli", "bowler": "Jofra Archer",
+            "runs": 6, "extras": 0, "extra_type": None, "is_legal": True,
+            "wicket": False, "wicket_type": None, "dismissed_batsman": None,
+            "batting_team": "India Warriors", "bowling_team": "Royal Strikers",
+            "timestamp": "2026-12-25T10:00:00+00:00", "commentary": "",
+        }
+        for i in range(1, 7)
+    ]
+
+    # Active Cycle 2: Innings 1 completes 5.0 overs with 42/2 -> target = 43
+    cycle2_balls = []
+    seq = 100
+    for i in range(30):
+        over = (i // 6) + 1
+        ball = (i % 6) + 1
+        is_w = i in (10, 25)
+        runs = 0 if is_w else (4 if i in (0, 6, 12) else (2 if i in (1, 2, 3, 4, 5, 7, 8, 9, 11, 13, 14, 15) else 1))
+        # runs = 3*4 + 12*2 + 13*1 = 12 + 24 + 13 = 49? Let's just compute dynamically!
+        cycle2_balls.append({
+            "match_id": "demo", "cycle": 2, "innings": 1, "seq": seq,
+            "over": over, "ball": ball,
+            "batsman": "Rohit Sharma" if i < 11 else "Virat Kohli",
+            "non_striker": "Suryakumar Yadav", "bowler": "Jofra Archer",
+            "runs": runs, "extras": 0, "extra_type": None, "is_legal": True,
+            "wicket": is_w, "wicket_type": "caught" if is_w else None,
+            "dismissed_batsman": "Rohit Sharma" if i == 10 else ("Virat Kohli" if i == 25 else None),
+            "batting_team": "India Warriors", "bowling_team": "Royal Strikers",
+            "timestamp": "2026-12-25T11:00:00+00:00", "commentary": "",
+        })
+        seq += 1
+
+    # Cycle 2, Innings 2 (chase): 7 legal balls + 1 wide = 1.1 overs, 1 wicket, 15 runs
+    inn2_events = [
+        (1, 1, 4, 0, None, True, False),
+        (1, 2, 0, 1, "wide", False, False),  # wide does NOT count as legal ball
+        (1, 2, 1, 0, None, True, False),
+        (1, 3, 6, 0, None, True, False),
+        (1, 4, 0, 0, None, True, True),       # wicket
+        (1, 5, 2, 0, None, True, False),
+        (1, 6, 0, 0, None, True, False),
+        (2, 1, 1, 0, None, True, False),
+    ]
+    for over, ball, runs, extras, ex_type, is_legal, is_w in inn2_events:
+        cycle2_balls.append({
+            "match_id": "demo", "cycle": 2, "innings": 2, "seq": seq,
+            "over": over, "ball": ball,
+            "batsman": "Jos Buttler", "non_striker": "Phil Salt", "bowler": "Jasprit Bumrah",
+            "runs": runs, "extras": extras, "extra_type": ex_type, "is_legal": is_legal,
+            "wicket": is_w, "wicket_type": "bowled" if is_w else None,
+            "dismissed_batsman": "Jos Buttler" if is_w else None,
+            "batting_team": "Royal Strikers", "bowling_team": "India Warriors",
+            "timestamp": "2026-12-25T11:10:00+00:00", "commentary": "",
+        })
+        seq += 1
+
+    for b in stale_balls + cycle2_balls:
+        await db.balls.insert_one(b)
+    await db.matches.update_one({"match_id": "demo"}, {"$set": {"current_cycle": 2, "last_seq": seq - 1}})
+
+    sb = client.get("/api/matches/demo").json()
+    expected_inn1_runs = sum(b["runs"] + b["extras"] for b in cycle2_balls if b["innings"] == 1)
+    expected_target = expected_inn1_runs + 1
+    expected_inn2_runs = 15
+    expected_runs_needed = expected_target - expected_inn2_runs
+
+    assert sb["cycle"] == 2
+    assert sb["current_innings"] == 2
+    assert sb["target"] == expected_target
+    assert sb["runs"] == expected_inn2_runs
+    assert sb["wickets"] == 1
+    assert sb["overs"] == "1.1"
+    assert sb["innings_2"]["legal_balls"] == 7
+    assert sb["balls_remaining"] == 23
+    assert sb["runs_needed"] == expected_runs_needed
+
+    # 1. Target & runs needed
+    r_target = client.post("/api/matches/demo/ask", json={"question": "What is the target and runs needed to win?"}).json()
+    assert str(expected_target) in r_target["answer"]
+    assert "15/1" in r_target["answer"]
+    assert "1.1 overs" in r_target["answer"]
+    assert "7 legal ball(s)" in r_target["answer"]
+    assert f"{expected_runs_needed} run(s)" in r_target["answer"]
+    assert "23 ball(s)" in r_target["answer"]
+
+    snap = r_target["stats_used"]
+    assert snap["cycle"] == 2
+    assert snap["innings"] == 2
+    assert snap["score"] == "15/1"
+    assert snap["overs"] == "1.1"
+    assert snap["legal_balls"] == 7
+    assert snap["balls_remaining"] == 23
+    assert snap["target"] == expected_target
+    assert snap["runs_needed"] == expected_runs_needed
+    assert snap["legal_balls"] + snap["balls_remaining"] == snap["max_overs"] * 6
+    assert expected_inn2_runs + snap["runs_needed"] == snap["target"]
+
+    # 2. Balls remaining
+    r_balls_left = client.post("/api/matches/demo/ask", json={"question": "How many balls remaining?"}).json()
+    assert "23 ball(s)" in r_balls_left["answer"]
+    assert f"{expected_runs_needed} run(s)" in r_balls_left["answer"]
+
+    # 3. Legal balls bowled
+    r_legal = client.post("/api/matches/demo/ask", json={"question": "How many legal balls have been bowled?"}).json()
+    assert "7 legal ball(s)" in r_legal["answer"]
+    assert "23 ball(s) remaining" in r_legal["answer"]

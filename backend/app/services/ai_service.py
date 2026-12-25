@@ -382,6 +382,9 @@ def _build_facts_snapshot(sb: Dict[str, Any]) -> Dict[str, Any]:
         "runs": sb["runs"],
         "wickets": sb["wickets"],
         "overs": sb["overs"],
+        "legal_balls": active_inn["legal_balls"],
+        "max_overs": sb["max_overs"],
+        "total_balls": sb["max_overs"] * 6,
         "run_rate": sb["run_rate"],
         "extras": sb["extras"],
         "total_runs_match": sb["total_runs_match"],
@@ -393,6 +396,7 @@ def _build_facts_snapshot(sb: Dict[str, Any]) -> Dict[str, Any]:
         "target": sb["target"],
         "runs_needed": sb["runs_needed"],
         "balls_remaining": sb["balls_remaining"],
+        "required_run_rate": sb["required_run_rate"],
         "status": sb["status"],
         "result": sb["result"],
         "top_scorer": sb["top_scorer"],
@@ -524,13 +528,48 @@ def _deterministic_grounded_answer(question: str, facts: Dict[str, Any]) -> Tupl
             True,
         )
 
-    # Target / chase
-    if "target" in q or "need to win" in q or "runs needed" in q:
+    # Target / chase / balls remaining / required run rate
+    if any(
+        k in q
+        for k in (
+            "target",
+            "chase",
+            "need to win",
+            "runs needed",
+            "balls remaining",
+            "balls left",
+            "required run rate",
+            "rrr",
+        )
+    ):
         if facts.get("target") is None:
+            if "balls remaining" in q or "balls left" in q:
+                return (
+                    f"Innings {facts['current_innings']} is in progress: {facts['batting_team']} are "
+                    f"{facts['score']} in {facts['overs']} overs ({facts['legal_balls']} legal ball(s) bowled, "
+                    f"{facts['balls_remaining']} ball(s) remaining in the innings).",
+                    True,
+                )
             return INSUFFICIENT_DATA_RESPONSE, True
+        if facts["runs_needed"] == 0:
+            return (
+                f"{facts['batting_team']} chased the target of {facts['target']} "
+                f"({facts['score']} in {facts['overs']} overs, {facts['legal_balls']} legal ball(s) bowled).",
+                True,
+            )
         return (
             f"The target for {facts['batting_team']} is {facts['target']}. "
-            f"They need {facts['runs_needed']} run(s) in {facts['balls_remaining']} ball(s).",
+            f"Currently {facts['score']} in {facts['overs']} overs ({facts['legal_balls']} legal ball(s) bowled), "
+            f"they need {facts['runs_needed']} run(s) in {facts['balls_remaining']} ball(s) "
+            f"(RRR {facts['required_run_rate']}).",
+            True,
+        )
+
+    # Legal balls bowled
+    if "legal ball" in q or "balls bowled" in q:
+        return (
+            f"In Innings {facts['current_innings']} ({facts['batting_team']} {facts['score']} in {facts['overs']} overs), "
+            f"{facts['legal_balls']} legal ball(s) have been bowled with {facts['balls_remaining']} ball(s) remaining.",
             True,
         )
 
@@ -574,6 +613,9 @@ def _stats_used_snapshot(facts: Dict[str, Any]) -> Dict[str, Any]:
         "batting_team": facts["batting_team"],
         "score": facts["score"],
         "overs": facts["overs"],
+        "legal_balls": facts["legal_balls"],
+        "max_overs": facts["max_overs"],
+        "balls_remaining": facts["balls_remaining"],
         "run_rate": facts["run_rate"],
         "fours": facts["fours"],
         "sixes": facts["sixes"],
@@ -587,6 +629,10 @@ def _stats_used_snapshot(facts: Dict[str, Any]) -> Dict[str, Any]:
         snapshot["innings_1_score"] = (
             f"{inn1['team']} {inn1['runs']}/{inn1['wickets']} ({inn1['overs']} ov)"
         )
+        if facts.get("target") is not None:
+            snapshot["target"] = facts["target"]
+            snapshot["runs_needed"] = facts["runs_needed"]
+            snapshot["required_run_rate"] = facts["required_run_rate"]
     return snapshot
 
 
@@ -655,6 +701,8 @@ async def answer_match_question(match_id: str, question: str) -> Dict[str, Any]:
         sys_inst = (
             "You are Krikbuzz Live's match data assistant. Answer ONLY using the provided JSON match facts. "
             "Do NOT use external cricket knowledge, do NOT extrapolate, and do NOT invent any numbers or players. "
+            "Fields score, runs, wickets, overs, legal_balls, balls_remaining, target, runs_needed, and required_run_rate "
+            "strictly describe the current innings (current_innings). Never mix Innings 1 or previous cycle stats into Innings 2 chase figures. "
             "Always state whether a player total, score, or boundary count is for Innings 1, Innings 2 (current innings), "
             "or the full match total so it is never confused with the current innings snapshot. "
             f"If the JSON does not directly contain the answer, respond with the exact sentence: {INSUFFICIENT_DATA_RESPONSE}"
